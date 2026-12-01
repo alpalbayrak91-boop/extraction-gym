@@ -64,6 +64,14 @@ fn extractors() -> IndexMap<&'static str, ExtractorDetail> {
                 use_for_bench: true,
             },
         ),
+        (
+            "tw4-dp-coupled-dag",
+            ExtractorDetail {
+                extractor: extract::tw4_dp_coupled_dag::Tw4DpCoupledDagExtractor.boxed(),
+                optimal: Optimal::Neither,
+                use_for_bench: true,
+            },
+        ),
         /*(
             "global-greedy-dag",
             ExtractorDetail {

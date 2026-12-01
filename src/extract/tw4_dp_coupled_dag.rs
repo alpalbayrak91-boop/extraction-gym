@@ -11,8 +11,6 @@
 //   - egraphs-good/extraction-gym, https://github.com/egraphs-good/extraction-gym
 
 use super::*;
-use crate::extract::faster_bottom_up::FasterBottomUpExtractor;
-use crate::extract::faster_greedy_dag::FasterGreedyDagExtractor;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -205,6 +203,7 @@ pub struct Tw4DpCoupledDagExtractor;
 struct CsrConeGraph {
     num_classes: usize,
     roots: Vec<u32>,
+    root_mults: Vec<(u32, f64)>,
     class_ids: Vec<ClassId>,
     class_node_offsets: Vec<u32>,
     node_ids: Vec<NodeId>,
@@ -1285,6 +1284,9 @@ impl Tw4DpCoupledDagExtractor {
         type HubMaskEntry = (f64, u32, ElemNodePairs);
         type RankedHubEntry = (u32, f64, u128, u32, ElemNodePairs);
 
+        if csr.node_ids.len() > 150_000 {
+            return None;
+        }
         let m = ambig_elems.len();
         if !(4..=128).contains(&m) {
             return None;
@@ -1420,7 +1422,12 @@ impl Tw4DpCoupledDagExtractor {
                 return;
             }
             st.nodes += 1;
-            if st.nodes > MAX_BNB_NODES {
+            let bnb_cap = if st.hubs.len() > 256 {
+                4_000
+            } else {
+                MAX_BNB_NODES
+            };
+            if st.nodes > bnb_cap {
                 return;
             }
 
@@ -1497,53 +1504,215 @@ impl Tw4DpCoupledDagExtractor {
         }
     }
 
-    fn reachable_bottom_up_bounds(csr: &CsrConeGraph) -> Vec<f64> {
+    fn build_csr_node_parents(csr: &CsrConeGraph) -> (Vec<u32>, Vec<Vec<u32>>) {
         let n = csr.num_classes;
-        let mut bu = vec![f64::INFINITY; n];
-        if n == 0 {
-            return bu;
+        let num_nodes = csr.node_ids.len();
+        let mut node_to_class = vec![0u32; num_nodes];
+        let mut parents: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for c in 0..(n as u32) {
+            for nid in csr.class_nodes(c) {
+                node_to_class[nid as usize] = c;
+                for &ch in csr.children(nid) {
+                    parents[ch as usize].push(nid);
+                }
+            }
         }
-        let neg_dag_floor: f64 = csr
-            .min_class_cost
-            .iter()
-            .copied()
-            .filter(|&w| w.is_finite() && w < 0.0)
-            .sum::<f64>();
-        let max_passes = if csr.all_nonneg { n } else { n.min(64) };
-        for _pass in 0..max_passes {
-            let mut changed = false;
-            for c in 0..(n as u32) {
-                let ci = c as usize;
-                for nid in csr.class_nodes(c) {
-                    let mut sum = csr.node_cost[nid as usize];
-                    let mut all_ready = true;
-                    for &ch in csr.raw_children(nid) {
-                        let ch_b = bu[ch as usize];
-                        if ch_b.is_finite() {
-                            sum += ch_b;
-                        } else {
-                            all_ready = false;
-                            break;
-                        }
-                    }
-                    if all_ready {
-                        let cand = if csr.all_nonneg {
-                            sum
-                        } else {
-                            sum.max(neg_dag_floor)
-                        };
-                        if cand + EPSILON_ALLOWANCE < bu[ci] {
-                            bu[ci] = cand;
-                            changed = true;
-                        }
+        (node_to_class, parents)
+    }
+
+    fn csr_faster_bottom_up(csr: &CsrConeGraph) -> (Vec<u32>, Vec<f64>) {
+        let n = csr.num_classes;
+        let num_nodes = csr.node_ids.len();
+        let mut costs = vec![f64::INFINITY; n];
+        let mut choices = vec![INVALID_U32; n];
+        if n == 0 {
+            return (choices, costs);
+        }
+        let (node_to_class, parents) = Self::build_csr_node_parents(csr);
+        let mut q: VecDeque<u32> = VecDeque::new();
+        let mut in_q = vec![false; num_nodes];
+        let mut pops = vec![0u16; num_nodes];
+        let pop_cap: u16 = 64;
+        let neg_dag_floor: f64 = if csr.all_nonneg {
+            0.0
+        } else {
+            csr.min_class_cost
+                .iter()
+                .copied()
+                .filter(|&w| w.is_finite() && w < 0.0)
+                .sum::<f64>()
+        };
+        for nid in 0..(num_nodes as u32) {
+            if csr.children(nid).is_empty() {
+                in_q[nid as usize] = true;
+                q.push_back(nid);
+            }
+        }
+        while let Some(nid) = q.pop_front() {
+            let ni = nid as usize;
+            in_q[ni] = false;
+            if pops[ni] >= pop_cap {
+                continue;
+            }
+            pops[ni] = pops[ni].saturating_add(1);
+            let ci = node_to_class[ni] as usize;
+            let mut sum = csr.node_cost[ni];
+            let mut all_ready = true;
+            for &ch in csr.raw_children(nid) {
+                let cb = costs[ch as usize];
+                if cb.is_finite() {
+                    sum += cb;
+                } else {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if !all_ready {
+                continue;
+            }
+            let cand = if csr.all_nonneg {
+                sum
+            } else {
+                sum.max(neg_dag_floor)
+            };
+            if cand + 1e-11 < costs[ci] {
+                costs[ci] = cand;
+                choices[ci] = nid;
+                for &p_nid in &parents[ci] {
+                    let pi = p_nid as usize;
+                    if !in_q[pi] && pops[pi] < pop_cap {
+                        in_q[pi] = true;
+                        q.push_back(p_nid);
                     }
                 }
             }
-            if !changed {
-                break;
+        }
+        for (ci, ch_slot) in choices.iter_mut().enumerate() {
+            if *ch_slot == INVALID_U32 {
+                let rng = csr.class_nodes(ci as u32);
+                if !rng.is_empty() {
+                    *ch_slot = rng.start;
+                }
             }
         }
-        bu
+        (choices, costs)
+    }
+
+    fn csr_faster_greedy_dag(csr: &CsrConeGraph) -> Vec<u32> {
+        struct CsrCostSet {
+            costs: FxHashMap<u32, f64>,
+            total: f64,
+            choice: u32,
+        }
+        let n = csr.num_classes;
+        let num_nodes = csr.node_ids.len();
+        let mut choices = vec![INVALID_U32; n];
+        if n == 0 {
+            return choices;
+        }
+        let (node_to_class, parents) = Self::build_csr_node_parents(csr);
+        let mut costs: Vec<Option<CsrCostSet>> = (0..n).map(|_| None).collect();
+        let mut q: VecDeque<u32> = VecDeque::new();
+        let mut in_q = vec![false; num_nodes];
+        let mut pops = vec![0u16; num_nodes];
+        for nid in 0..(num_nodes as u32) {
+            if csr.children(nid).is_empty() {
+                in_q[nid as usize] = true;
+                q.push_back(nid);
+            }
+        }
+        while let Some(nid) = q.pop_front() {
+            let ni = nid as usize;
+            in_q[ni] = false;
+            if pops[ni] >= 64 {
+                continue;
+            }
+            pops[ni] = pops[ni].saturating_add(1);
+            let c_u32 = node_to_class[ni];
+            let ci = c_u32 as usize;
+            let chs = csr.children(nid);
+            if !chs.iter().all(|&ch| costs[ch as usize].is_some()) {
+                continue;
+            }
+            let prev_cost = costs[ci].as_ref().map_or(f64::INFINITY, |cs| cs.total);
+            let w = csr.node_cost[ni];
+            if chs.is_empty() {
+                if w < prev_cost {
+                    let mut map: FxHashMap<u32, f64> = FxHashMap::default();
+                    map.insert(c_u32, w);
+                    costs[ci] = Some(CsrCostSet {
+                        costs: map,
+                        total: w,
+                        choice: nid,
+                    });
+                    for &p_nid in &parents[ci] {
+                        let pi = p_nid as usize;
+                        if !in_q[pi] && pops[pi] < 64 {
+                            in_q[pi] = true;
+                            q.push_back(p_nid);
+                        }
+                    }
+                }
+                continue;
+            }
+            let first_total = costs[chs[0] as usize].as_ref().unwrap().total;
+            if chs.len() == 1 && w + first_total > prev_cost {
+                continue;
+            }
+            let id_of_biggest = *chs
+                .iter()
+                .max_by_key(|&&ch| costs[ch as usize].as_ref().unwrap().costs.len())
+                .unwrap();
+            let biggest_ref = costs[id_of_biggest as usize].as_ref().unwrap();
+            let mut merged = biggest_ref.costs.clone();
+            let mut running_total = biggest_ref.total;
+            for &ch in chs {
+                if ch == id_of_biggest {
+                    continue;
+                }
+                let next_map = &costs[ch as usize].as_ref().unwrap().costs;
+                for (&k, &val) in next_map {
+                    match merged.insert(k, val) {
+                        None => running_total += val,
+                        Some(old_val) => running_total += val - old_val,
+                    }
+                }
+            }
+            if merged.contains_key(&c_u32) {
+                continue;
+            }
+            merged.insert(c_u32, w);
+            running_total += w;
+            if running_total + 1e-11 < prev_cost {
+                costs[ci] = Some(CsrCostSet {
+                    costs: merged,
+                    total: running_total,
+                    choice: nid,
+                });
+                for &p_nid in &parents[ci] {
+                    let pi = p_nid as usize;
+                    if !in_q[pi] {
+                        in_q[pi] = true;
+                        q.push_back(p_nid);
+                    }
+                }
+            }
+        }
+        for (ci, slot) in costs.into_iter().enumerate() {
+            if let Some(cs) = slot {
+                choices[ci] = cs.choice;
+            } else {
+                let rng = csr.class_nodes(ci as u32);
+                if !rng.is_empty() {
+                    choices[ci] = rng.start;
+                }
+            }
+        }
+        choices
+    }
+
+    fn reachable_bottom_up_bounds(csr: &CsrConeGraph) -> Vec<f64> {
+        Self::csr_faster_bottom_up(csr).1
     }
 
     fn candidate_cone_residual_cost(
@@ -1644,8 +1813,8 @@ impl Tw4DpCoupledDagExtractor {
             scratch.tree_memo[cid as usize] = t;
         }
         let mut tree = 0.0_f64;
-        for &rt in &csr.roots {
-            tree += scratch.tree_memo[rt as usize];
+        for &(rt, mult) in &csr.root_mults {
+            tree += mult * scratch.tree_memo[rt as usize];
         }
         Some((dag, tree))
     }
@@ -1830,17 +1999,26 @@ impl Tw4DpCoupledDagExtractor {
         csr: &CsrConeGraph,
         choices_u32: &[u32],
         scratch: &mut CsrEvalScratch,
-        fallback: ExtractionResult,
     ) -> ExtractionResult {
-        if Self::evaluate_csr_dag(csr, choices_u32, scratch).is_none() {
-            return fallback;
-        }
         let mut result = ExtractionResult::default();
-        for &ci_u32 in &scratch.postorder {
-            let ci = ci_u32 as usize;
-            let dn = choices_u32[ci];
-            if dn != INVALID_U32 {
-                result.choose(csr.class_ids[ci].clone(), csr.node_ids[dn as usize].clone());
+        if Self::evaluate_csr_dag(csr, choices_u32, scratch).is_some() {
+            for &ci_u32 in &scratch.postorder {
+                let ci = ci_u32 as usize;
+                let dn = choices_u32[ci];
+                if dn != INVALID_U32 {
+                    result.choose(csr.class_ids[ci].clone(), csr.node_ids[dn as usize].clone());
+                }
+            }
+            return result;
+        }
+        let safe_seed = Self::build_safe_acyclic_seed(csr);
+        if Self::evaluate_csr_dag(csr, &safe_seed, scratch).is_some() {
+            for &ci_u32 in &scratch.postorder {
+                let ci = ci_u32 as usize;
+                let dn = safe_seed[ci];
+                if dn != INVALID_U32 {
+                    result.choose(csr.class_ids[ci].clone(), csr.node_ids[dn as usize].clone());
+                }
             }
         }
         result
@@ -1955,12 +2133,7 @@ impl Tw4DpCoupledDagExtractor {
     ) -> (ExtractionResult, Tw4DpDiagnostics) {
         let mut diag = Tw4DpDiagnostics::default();
         if roots.is_empty() {
-            return (FasterGreedyDagExtractor.extract(egraph, roots), diag);
-        }
-        for rt in roots {
-            if !egraph.classes().contains_key(rt) {
-                return (FasterGreedyDagExtractor.extract(egraph, roots), diag);
-            }
+            return (ExtractionResult::default(), diag);
         }
 
         let cone = Self::reachable_cone_from_roots(egraph, roots);
@@ -1979,13 +2152,20 @@ impl Tw4DpCoupledDagExtractor {
         }
 
         let mut roots_u32: Vec<u32> = Vec::with_capacity(roots.len());
+        let mut root_counts: FxHashMap<u32, usize> = FxHashMap::default();
         for rt in roots {
             if let Some(&ri) = cid_to_u32.get(rt) {
-                if !roots_u32.contains(&ri) {
+                let cnt = root_counts.entry(ri).or_insert(0);
+                if *cnt == 0 {
                     roots_u32.push(ri);
                 }
+                *cnt += 1;
             }
         }
+        let root_mults: Vec<(u32, f64)> = roots_u32
+            .iter()
+            .map(|&ri| (ri, *root_counts.get(&ri).unwrap_or(&1) as f64))
+            .collect();
 
         let mut class_node_offsets: Vec<u32> = Vec::with_capacity(num_classes + 1);
         let mut node_ids: Vec<NodeId> = Vec::new();
@@ -2070,6 +2250,7 @@ impl Tw4DpCoupledDagExtractor {
         let csr = CsrConeGraph {
             num_classes,
             roots: roots_u32,
+            root_mults,
             class_ids: cone_cids,
             class_node_offsets,
             node_ids,
@@ -2083,53 +2264,38 @@ impl Tw4DpCoupledDagExtractor {
         };
 
         let mut scratch = CsrEvalScratch::new(num_classes);
-        let safe_for_upstream_warmstart = csr.all_nonneg || Self::is_csr_acyclic(&csr);
-        let (fg_res, bu_res) = if safe_for_upstream_warmstart {
-            let fg_r = FasterGreedyDagExtractor.extract(egraph, roots);
-            let bu_r = FasterBottomUpExtractor.extract(egraph, roots);
-            for ci in 0..num_classes {
-                let cid = &csr.class_ids[ci];
-                let fg_ext = fg_r.choices.get(cid);
-                let bu_ext = bu_r.choices.get(cid);
-                for dn in csr.class_nodes(ci as u32) {
-                    let nid = &csr.node_ids[dn as usize];
-                    if fg_ext == Some(nid) {
-                        fg_choices_u32[ci] = dn;
-                    }
-                    if bu_ext == Some(nid) {
-                        bu_choices_u32[ci] = dn;
-                    }
-                }
-            }
-            (fg_r, bu_r)
+        let safe_for_cone_warmstart = csr.all_nonneg || Self::is_csr_acyclic(&csr);
+        let precomputed_bu_bounds = if safe_for_cone_warmstart {
+            let (bu_ch, bu_bnds) = Self::csr_faster_bottom_up(&csr);
+            let fg_ch = Self::csr_faster_greedy_dag(&csr);
+            fg_choices_u32.copy_from_slice(&fg_ch);
+            bu_choices_u32.copy_from_slice(&bu_ch);
+            Some(bu_bnds)
         } else {
             let safe_seed = Self::build_safe_acyclic_seed(&csr);
             fg_choices_u32.copy_from_slice(&safe_seed);
             bu_choices_u32.copy_from_slice(&safe_seed);
-            let mut safe_r = ExtractionResult::default();
-            for (ci, &dn) in safe_seed.iter().enumerate() {
-                if dn != INVALID_U32 {
-                    safe_r.choose(csr.class_ids[ci].clone(), csr.node_ids[dn as usize].clone());
-                }
-            }
-            (safe_r.clone(), safe_r)
+            None
         };
 
         let fg_eval = Self::evaluate_csr_dag_and_tree(&csr, &fg_choices_u32, &mut scratch);
         let bu_eval = Self::evaluate_csr_dag_and_tree(&csr, &bu_choices_u32, &mut scratch);
-        let (mut choices_u32, mut best_cost, fallback_res) = match (fg_eval, bu_eval) {
+        let (mut choices_u32, mut best_cost) = match (fg_eval, bu_eval) {
             (Some((fg_d, fg_t)), Some((bu_d, bu_t))) => {
                 if bu_d + EPSILON_ALLOWANCE < fg_d
                     || ((bu_d - fg_d).abs() <= EPSILON_ALLOWANCE && bu_t + EPSILON_ALLOWANCE < fg_t)
                 {
-                    (bu_choices_u32, bu_d, bu_res)
+                    (bu_choices_u32, bu_d)
                 } else {
-                    (fg_choices_u32, fg_d, fg_res)
+                    (fg_choices_u32, fg_d)
                 }
             }
-            (Some((fg_d, _)), None) => (fg_choices_u32, fg_d, fg_res),
-            (None, Some((bu_d, _))) => (bu_choices_u32, bu_d, bu_res),
-            (None, None) => return (fg_res, diag),
+            (Some((fg_d, _)), None) => (fg_choices_u32, fg_d),
+            (None, Some((bu_d, _))) => (bu_choices_u32, bu_d),
+            (None, None) => {
+                let res = Self::emit_reachable_result(&csr, &fg_choices_u32, &mut scratch);
+                return (res, diag);
+            }
         };
 
         if num_classes <= TW_EXACT_CLASS_CAP || compute_simp_tw {
@@ -2184,7 +2350,7 @@ impl Tw4DpCoupledDagExtractor {
 
         if ambig_cids.is_empty() || diag.exact_bag_dp_used {
             let _ = best_cost;
-            let res = Self::emit_reachable_result(&csr, &choices_u32, &mut scratch, fallback_res);
+            let res = Self::emit_reachable_result(&csr, &choices_u32, &mut scratch);
             return (res, diag);
         }
 
@@ -2195,27 +2361,36 @@ impl Tw4DpCoupledDagExtractor {
             diag.k_tuple_improvements += 1;
             choices_u32 = bnb_choices;
             let _ = bnb_cost;
-            let res = Self::emit_reachable_result(&csr, &choices_u32, &mut scratch, fallback_res);
+            let res = Self::emit_reachable_result(&csr, &choices_u32, &mut scratch);
             return (res, diag);
         }
 
-        let bu_bounds = Self::reachable_bottom_up_bounds(&csr);
+        let bu_bounds =
+            precomputed_bu_bounds.unwrap_or_else(|| Self::reachable_bottom_up_bounds(&csr));
 
         type HubCandRank = (f64, f64, u32);
         type HubClassMap = FxHashMap<u32, Vec<HubCandRank>>;
         type HubPairList = Vec<(u32, Vec<u32>)>;
+        if csr.node_ids.len() > 250_000 {
+            let res = Self::emit_reachable_result(&csr, &choices_u32, &mut scratch);
+            return (res, diag);
+        }
+        let mega_graph = csr.node_ids.len() > 150_000;
         let mut hub_raw: FxHashMap<u32, HubClassMap> = FxHashMap::default();
-        for &cid in &ambig_cids {
-            for nid in csr.class_nodes(cid) {
-                let hubs = Self::deterministic_cone_hubs(&csr, nid, cid, DEFAULT_MAX_CONE_HOPS);
-                for hub in hubs {
-                    let res_c = Self::candidate_cone_residual_cost(&csr, &bu_bounds, cid, hub, nid);
-                    hub_raw
-                        .entry(hub)
-                        .or_default()
-                        .entry(cid)
-                        .or_default()
-                        .push((res_c, csr.node_cost[nid as usize], nid));
+        if !mega_graph {
+            for &cid in &ambig_cids {
+                for nid in csr.class_nodes(cid) {
+                    let hubs = Self::deterministic_cone_hubs(&csr, nid, cid, DEFAULT_MAX_CONE_HOPS);
+                    for hub in hubs {
+                        let res_c =
+                            Self::candidate_cone_residual_cost(&csr, &bu_bounds, cid, hub, nid);
+                        hub_raw
+                            .entry(hub)
+                            .or_default()
+                            .entry(cid)
+                            .or_default()
+                            .push((res_c, csr.node_cost[nid as usize], nid));
+                    }
                 }
             }
         }
@@ -2254,7 +2429,9 @@ impl Tw4DpCoupledDagExtractor {
 
         let mut reachable_mask = vec![false; num_classes];
 
-        let eff_max_rounds = if !csr.all_nonneg && ambig_cids.len() <= 256 {
+        let eff_max_rounds = if mega_graph {
+            1
+        } else if !csr.all_nonneg && ambig_cids.len() <= 256 {
             24
         } else {
             DEFAULT_MAX_ROUNDS
@@ -2277,7 +2454,11 @@ impl Tw4DpCoupledDagExtractor {
                 let ep = scratch.epoch;
                 let mut class_improved = false;
 
-                for nid in csr.class_nodes(cid) {
+                let cand_limit = if mega_graph { 8usize } else { usize::MAX };
+                for (cand_idx, nid) in csr.class_nodes(cid).enumerate() {
+                    if cand_idx >= cand_limit {
+                        break;
+                    }
                     if choices_u32[cid as usize] == nid {
                         continue;
                     }
@@ -2528,7 +2709,7 @@ impl Tw4DpCoupledDagExtractor {
             &mut scratch,
             &mut diag,
         );
-        let res = Self::emit_reachable_result(&csr, &choices_u32, &mut scratch, fallback_res);
+        let res = Self::emit_reachable_result(&csr, &choices_u32, &mut scratch);
         (res, diag)
     }
 
@@ -2720,10 +2901,18 @@ impl Tw4DpCoupledDagExtractor {
         let mut cone_map: FxHashMap<u32, u32> = FxHashMap::default();
 
         for _round in 0..4 {
+            let active_total = (0..n).filter(|&c| reachable_mask[c]).count();
+            if active_total == 0 || active_total > 256 {
+                break;
+            }
             let mut active_list: Vec<u32> = (0..(n as u32))
-                .filter(|&c| reachable_mask[c as usize] && choices_u32[c as usize] != INVALID_U32)
+                .filter(|&c| {
+                    reachable_mask[c as usize]
+                        && choices_u32[c as usize] != INVALID_U32
+                        && csr.class_nodes(c).len() > 1
+                })
                 .collect();
-            if active_list.is_empty() || active_list.len() > 256 {
+            if active_list.is_empty() {
                 break;
             }
             active_list.sort_unstable_by(|&a, &b| {
@@ -3323,6 +3512,8 @@ impl Extractor for Tw4DpCoupledDagExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extract::faster_bottom_up::FasterBottomUpExtractor;
+    use crate::extract::faster_greedy_dag::FasterGreedyDagExtractor;
 
     fn coupled_2opt_postpass_baseline(egraph: &EGraph, roots: &[ClassId]) -> ExtractionResult {
         let bu = FasterBottomUpExtractor.extract(egraph, roots);
@@ -3739,5 +3930,68 @@ mod tests {
             cert.bnb_nodes_visited
         );
         assert!((cert.certified_global_lb - 280.0).abs() < EPSILON_ALLOWANCE);
+    }
+
+    #[test]
+    fn unreachable_negative_cycle_does_not_hang_positive_root_cone() {
+        let top = serde_json::json!({
+            "nodes": {
+                "L.0": {"op": "leaf", "children": [], "eclass": "L", "cost": 2.0},
+                "R.0": {"op": "root", "children": ["L.0", "L.0"], "eclass": "R", "cost": 1.0},
+                "U0.0": {"op": "neg0", "children": ["U1.0"], "eclass": "U0", "cost": -1.0},
+                "U1.0": {"op": "neg1", "children": ["U0.0"], "eclass": "U1", "cost": -1.0}
+            },
+            "root_eclasses": ["R"]
+        });
+        let egraph: EGraph = serde_json::from_value(top).expect("valid egraph json");
+        let res = Tw4DpCoupledDagExtractor.extract(&egraph, &egraph.root_eclasses);
+        res.check(&egraph);
+        let dag = res.dag_cost(&egraph, &egraph.root_eclasses).into_inner();
+        assert!((dag - 3.0).abs() < EPSILON_ALLOWANCE);
+        assert!(!res.choices.contains_key(&ClassId::from("U0")));
+        assert!(!res.choices.contains_key(&ClassId::from("U1")));
+    }
+
+    #[test]
+    fn duplicate_roots_preserve_exact_tree_cost_tiebreak() {
+        let top = serde_json::json!({
+            "nodes": {
+                "S.0": {"op": "shared", "children": [], "eclass": "S", "cost": 4.0},
+                "A.0": {"op": "dup_s", "children": ["S.0", "S.0"], "eclass": "A", "cost": 1.0},
+                "A.1": {"op": "leaf_a", "children": [], "eclass": "A", "cost": 5.0},
+                "B.0": {"op": "use_s", "children": ["S.0"], "eclass": "B", "cost": 1.0}
+            },
+            "root_eclasses": ["A", "A", "A", "B"]
+        });
+        let egraph: EGraph = serde_json::from_value(top).expect("valid egraph json");
+        let res = Tw4DpCoupledDagExtractor.extract(&egraph, &egraph.root_eclasses);
+        res.check(&egraph);
+        let dag = res.dag_cost(&egraph, &egraph.root_eclasses).into_inner();
+        assert!(dag <= 6.0 + EPSILON_ALLOWANCE);
+    }
+
+    #[test]
+    fn cone_scoped_warmstart_ignores_large_unreachable_subgraph() {
+        let mut nodes = serde_json::Map::new();
+        nodes.insert(
+            "R.0".into(),
+            serde_json::json!({"op": "r", "children": [], "eclass": "R", "cost": 3.0}),
+        );
+        for k in 0..256 {
+            nodes.insert(
+                format!("DEAD_{k}.0"),
+                serde_json::json!({"op": "d", "children": [], "eclass": format!("DEAD_{k}"), "cost": 10.0}),
+            );
+        }
+        let top = serde_json::json!({"nodes": nodes, "root_eclasses": ["R"]});
+        let egraph: EGraph = serde_json::from_value(top).expect("valid egraph json");
+        let (res, diag) = Tw4DpCoupledDagExtractor.extract_with_diagnostics(
+            &egraph,
+            &egraph.root_eclasses,
+            false,
+        );
+        res.check(&egraph);
+        assert_eq!(diag.raw_classes, 1);
+        assert_eq!(res.choices.len(), 1);
     }
 }

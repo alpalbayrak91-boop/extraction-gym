@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 pub use crate::*;
 
+pub mod beam_qvs_fastegraph;
 pub mod bottom_up;
+pub mod fast_egraph;
 pub mod faster_bottom_up;
 pub mod faster_greedy_dag;
 #[cfg(feature = "ilp-cbc")]

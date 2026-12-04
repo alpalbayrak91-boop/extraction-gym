@@ -57,6 +57,14 @@ fn extractors() -> IndexMap<&'static str, ExtractorDetail> {
             },
         ),
         (
+            "qvs-beam-4",
+            ExtractorDetail {
+                extractor: extract::beam_qvs_fastegraph::QvsBeamDagExtractor::<4>::default().boxed(),
+                optimal: Optimal::Neither,
+                use_for_bench: true,
+            },
+        ),
+        (
             "faster-greedy-dag",
             ExtractorDetail {
                 extractor: extract::faster_greedy_dag::FasterGreedyDagExtractor.boxed(),
